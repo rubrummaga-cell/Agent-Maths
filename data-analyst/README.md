@@ -46,6 +46,24 @@ fonctionne normalement.
   contexte sont mémorisés par la session.
 - En ligne de commande : `mistral agents chat data-analyst`.
 
+## Utilisation locale (sans déploiement, plan gratuit)
+
+Le déploiement géré nécessite un forfait pay-as-you-go ou Enterprise. Sans lui, l'agent tourne
+localement avec les mêmes outils :
+
+```bash
+git clone https://github.com/rubrummaga-cell/Agent-Maths
+cd Agent-Maths/data-analyst
+uv sync
+echo 'MISTRAL_API_KEY=<votre-clé>' > .env
+uv run --env-file .env agents chat
+```
+
+Puis collez le lien du CSV et posez vos questions ; `Ctrl+D` ou `/exit` pour quitter. La mémoire
+de conversation vaut pour la durée du chat : une nouvelle session repart de zéro. Connectez
+Google Drive / OneDrive dans Studio (https://console.mistral.ai/build/connectors) pour que
+l'agent puisse télécharger vos fichiers avec votre compte.
+
 ## Développement
 
 ```bash
