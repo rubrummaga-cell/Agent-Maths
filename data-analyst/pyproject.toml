@@ -1,0 +1,9 @@
+[project]
+name = "data-analyst"
+version = "0.1.0"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "alphagenome>=2.1.0",
+    "mistralai-agents[bashkit,cloud]==1.2.1",
+    "pandas>=3.1.2",
+]
