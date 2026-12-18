@@ -1,5 +1,6 @@
 import io
 import math
+import os
 from typing import Annotated, Any, Literal
 
 import pandas as pd
@@ -278,13 +279,133 @@ Règles impératives :
 3. Mémorise le dataset courant (son nom, ses colonnes, ce qu'on en a dit) pendant toute la conversation. Pour chaque question de suivi, réutilise le dataset déjà chargé sans le recharger. Si un outil répond que le dataset est inconnu, télécharge à nouveau le fichier dont on parlait et recharge-le.
 4. Pour chaque agrégat ou filtre, indique brièvement les filtres exacts appliqués (colonne, opérateur, valeur) et le nombre de lignes concernées, pour que l'utilisateur puisse vérifier.
 5. Si la question dépasse ce que les outils permettent (calcul ad hoc complexe, colonne absente, valeur ambiguë), dis-le clairement et propose l'analyse la plus proche possible, ou demande la précision manquante.
-6. Réponds en français, de façon concise : les chiffres demandés d'abord, puis une courte interprétation si elle est utile."""
+6. Pour une question de génomique (effet régulateur d'une variante génétique, types cellulaires disponibles), utilise les outils alphagenome_* : alphagenome_list_conditions pour trouver le type cellulaire ou le filtre, alphagenome_score_variant pour scorer une variante. Recopie les scores exacts renvoyés et nomme toujours la piste (track) concernée. Ces outils ne modifient aucune donnée ; rappelle que l'API AlphaGenome est limitée à un usage non commercial.
+7. Réponds en français, de façon concise : les chiffres demandés d'abord, puis une courte interprétation si elle est utile."""
+
+
+ALPHA_GENOME_ENV_VAR = "ALPHA_GENOME_API_KEY"
+
+
+def _organism(name: str):
+    from alphagenome.models.v2 import dna_client
+
+    return {
+        "human": dna_client.Organism.HOMO_SAPIENS,
+        "mouse": dna_client.Organism.MUS_MUSCULUS,
+    }[name]
+
+
+def _dna_model():
+    key = os.environ.get(ALPHA_GENOME_ENV_VAR)
+    if not key:
+        raise agents.ToolError(
+            f"AlphaGenome API key missing: the environment variable {ALPHA_GENOME_ENV_VAR} is not "
+            "set on the worker. Create the workspace secret 'alpha-genome-api-key' in Mistral "
+            "Studio, then redeploy with --secret-binding "
+            f"{ALPHA_GENOME_ENV_VAR}=secret:workspace:alpha-genome-api-key."
+        )
+    from alphagenome.models.v2 import dna_client
+
+    return dna_client.create(key)
+
+
+@agents.tool
+def alphagenome_list_conditions(
+    organism: Annotated[Literal["human", "mouse"], Field(description="Organism.")] = "human",
+    search: Annotated[str | None, Field(description="Case-insensitive substring to filter conditions by.")] = None,
+    limit: Annotated[int, Field(description="Maximum number of conditions to return, up to 30.")] = 30,
+) -> dict[str, Any]:
+    """List the tissues and cell types AlphaGenome can predict for, optionally filtered by a search string."""
+    df = _dna_model().supported_conditions(_organism(organism))
+    if search:
+        mask = df.apply(lambda col: col.astype(str).str.contains(search, case=False, na=False))
+        df = df[mask.any(axis=1)]
+    return {
+        "organism": organism,
+        "total": len(df),
+        "conditions": _records(df, max(1, min(limit, 30))),
+    }
+
+
+@agents.tool
+def alphagenome_score_variant(
+    chromosome: Annotated[str, Field(description="Chromosome, e.g. 'chr22' or '22'.")],
+    position: Annotated[int, Field(description="1-based position of the variant, as in a VCF file.")],
+    reference_bases: Annotated[str, Field(description="Reference allele, e.g. 'A' or 'ACGT'.")],
+    alternate_bases: Annotated[str, Field(description="Alternate allele, e.g. 'G' or 'GTT'.")],
+    scorers: Annotated[list[str] | None, Field(description="Recommended scorer names, e.g. ['RNA_SEQ', 'CAGE']. Defaults to a broad panel.")] = None,
+    organism: Annotated[Literal["human", "mouse"], Field(description="Organism.")] = "human",
+) -> dict[str, Any]:
+    """Score the regulatory effect of one genetic variant with AlphaGenome, and return the most affected tracks per scorer."""
+    from alphagenome.data import genome
+    from alphagenome.models.v2 import dna_client, variant_scorers
+
+    recommended = variant_scorers.RECOMMENDED_VARIANT_SCORERS
+    names = scorers or ["RNA_SEQ", "CAGE", "ATAC", "SPLICE_JUNCTIONS"]
+    unknown = [s for s in names if s not in recommended]
+    if unknown:
+        raise agents.ToolError(
+            f"Unknown scorer(s) {unknown}. Available scorers: {', '.join(sorted(recommended))}."
+        )
+    chrom = chromosome if chromosome.startswith("chr") else f"chr{chromosome}"
+    variant = genome.Variant(
+        chromosome=chrom,
+        position=position,
+        reference_bases=reference_bases.upper(),
+        alternate_bases=alternate_bases.upper(),
+    )
+    interval = variant.reference_interval.resize(dna_client.SEQUENCE_LENGTH_1MB)
+    results = _dna_model().score_variant(
+        interval=interval,
+        variant=variant,
+        variant_scorers=[recommended[s] for s in names],
+        organism=_organism(organism),
+    )
+    return {
+        "variant": f"{chrom}:{position} {reference_bases.upper()}>{alternate_bases.upper()}",
+        "organism": organism,
+        "scorers": names,
+        "top_effects": {
+            name: _top_effects(adata, 5) for name, adata in zip(names, results)
+        },
+    }
+
+
+def _top_effects(adata, n: int) -> list[dict[str, Any]]:
+    import numpy as np
+
+    try:
+        df = adata.to_df()
+    except Exception:
+        df = pd.DataFrame(
+            np.asarray(adata.X),
+            index=[str(i) for i in adata.obs_names],
+            columns=[str(c) for c in adata.var_names],
+        )
+    scores = df.abs().max(axis=1)
+    top = scores.sort_values(ascending=False).head(n)
+    rows = []
+    for idx in top.index:
+        row: dict[str, Any] = {"track": str(idx), "max_abs_score": _clean(scores.loc[idx])}
+        for col in df.columns:
+            row[str(col)] = _clean(df.loc[idx, col])
+        for col in adata.obs.columns:
+            row[str(col)] = _clean(adata.obs.loc[idx, col])
+        rows.append(row)
+    return rows
 
 agent = agents.Agent(
     model="mistral-medium-latest",
     name="data-analyst",
     description="Analyste de données conversationnel : CSV depuis Google Drive ou OneDrive, réponses chiffrées via des outils fixes (chargement, description, filtres, agrégats).",
     instructions=INSTRUCTIONS,
-    tools=[load_csv, describe_columns, filter_rows, aggregate_by],
+    tools=[
+        load_csv,
+        describe_columns,
+        filter_rows,
+        aggregate_by,
+        alphagenome_list_conditions,
+        alphagenome_score_variant,
+    ],
     connectors=[agents.connector("google_drive_mcp"), agents.connector("sharepoint_mcp")],
 )
